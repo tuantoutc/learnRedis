@@ -1,21 +1,23 @@
 package com.example.testredis.service.impl;
 
-import com.example.testredis.common.anotation.DistributedLock;
 import com.example.testredis.domain.entity.ProductEntity;
 import com.example.testredis.domain.record.FlashSaleRequest;
 import com.example.testredis.domain.record.FlashSaleResponse;
 import com.example.testredis.repository.ProductRepository;
 import com.example.testredis.service.FlashSaleService;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.Cache;
-import org.springframework.cache.CacheManager;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 
 @Service
@@ -23,9 +25,24 @@ import java.time.LocalDateTime;
 @Slf4j
 public class FlashSaleServiceImpl implements FlashSaleService {
 
-    private final ProductRepository productRepository;
-    private final CacheManager cacheManager;
+    public static final String STOCK_KEY_PREFIX = "flash_sale:stock:";
+    public static final String ORDER_STREAM_KEY = "flash_sale:orders:stream";
 
+    private final ProductRepository productRepository;
+    private final StringRedisTemplate stringRedisTemplate;
+
+    // Lớp 1 (Local Cache): Đánh dấu sản phẩm đã hết hàng ngay trên RAM để chặn request thừa
+    private final Map<Long, Boolean> soldOutMap = new ConcurrentHashMap<>();
+
+    // Đối tượng chứa Lua Script, Spring sẽ tự cache bằng mã SHA1 (chạy EVALSHA rất nhanh)
+    private DefaultRedisScript<Long> flashSaleStreamScript;
+
+    @PostConstruct
+    public void initScript() {
+        flashSaleStreamScript = new DefaultRedisScript<>();
+        flashSaleStreamScript.setLocation(new ClassPathResource("scripts/flash_sale_stream.lua"));
+        flashSaleStreamScript.setResultType(Long.class);
+    }
 
 //    @Override
 //    public FlashSaleResponse sale(FlashSaleRequest request) {
@@ -91,54 +108,70 @@ public class FlashSaleServiceImpl implements FlashSaleService {
 //    }
 
     @Override
-    @DistributedLock(key = "'lock:flash_sale:' + #request.productId()", waitTime = 5, leaseTime = -1)
-    @Transactional
     public FlashSaleResponse sale(FlashSaleRequest request) {
-        ProductEntity productEntity = productRepository
-                .findById(request.productId())
-                .orElse(null);
-        if (productEntity == null) {
-            return new FlashSaleResponse(request, "Không có sản phẩm này trong dữ liệu", LocalDateTime.now());
+        Long productId = request.productId();
+
+        // 1. Chặn ngay trên RAM nếu sản phẩm đã hết sạch hàng (tốn 0ms mạng)
+        if (Boolean.TRUE.equals(soldOutMap.get(productId))) {
+            return new FlashSaleResponse(request, "Sản phẩm đã hết hàng", LocalDateTime.now());
         }
-        if (productEntity.getStock() <= 0) {
+
+        // 2. Tạo mã đơn hàng duy nhất và gọi Lua Script (Trừ kho + XADD vào Stream nguyên tử)
+        String orderId = UUID.randomUUID().toString();
+        String stockKey = STOCK_KEY_PREFIX + productId;
+
+        long result = stringRedisTemplate.execute(
+                flashSaleStreamScript,
+                Arrays.asList(stockKey, ORDER_STREAM_KEY), // KEYS[1], KEYS[2]
+                String.valueOf(request.quantity()),        // ARGV[1]
+                String.valueOf(productId),                 // ARGV[2]
+                String.valueOf(request.userId()),          // ARGV[3]
+                orderId                                    // ARGV[4]
+        );
+
+        // 3. Xử lý mã trả về từ Lua Script
+        if (result == -1L) {
+            return new FlashSaleResponse(request, "Sản phẩm chưa mở bán Flash Sale", LocalDateTime.now());
+        }
+        if (result == -2L) {
+            soldOutMap.put(productId, true); // Bật cờ hết hàng trên RAM
             return new FlashSaleResponse(request, "Không mua được gì cả do hết hàng", LocalDateTime.now());
         }
-        if (request.quantity() > productEntity.getStock()) {
-            return new FlashSaleResponse(
-                    request,
-                    "Kho chỉ còn " + productEntity.getStock() + " sản phẩm, không đủ số lượng bạn đặt",
-                    LocalDateTime.now()
-            );
+        if (result == -3L) {
+            // KHÔNG bật soldOutMap ở đây vì kho vẫn còn ít hàng cho người đặt số lượng nhỏ hơn
+            return new FlashSaleResponse(request, "Kho không đủ số lượng bạn đặt", LocalDateTime.now());
         }
 
-        productEntity.setStock(productEntity.getStock() - request.quantity());
-        productRepository.save(productEntity);
+        // Nếu tồn kho vừa về đúng 0 -> bật cờ hết hàng ngay lập tức
+        if (result == 0L) {
+            soldOutMap.put(productId, true);
+        }
 
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                evictProductCache(request.productId());
-            }
-        });
-
-        return new FlashSaleResponse(request, "Đã mua thành công", LocalDateTime.now());
+        // 4. Trả kết quả ngay lập tức, việc ghi DB sẽ do Consumer chạy nền xử lý
+        return new FlashSaleResponse(
+                request,
+                "Đặt hàng thành công (Mã đơn: " + orderId + "), đang xử lý",
+                LocalDateTime.now()
+        );
     }
 
-    private void evictProductCache(Long productId) {
-        Cache cache = cacheManager.getCache("product-detail");
-        if (cache != null) {
-            cache.evict(productId);
-        }
-        Cache cacheList = cacheManager.getCache("product-list");
-        if (cacheList != null) {
-            cacheList.clear();
-        }
-    }
-
+    /**
+     * Gọi API này trước khi bắt đầu Flash Sale để nạp tồn kho từ DB lên Redis
+     */
     @Override
     public String resetStockFlashSale(Long productId) {
+        ProductEntity product = productRepository.findById(productId)
+                .orElseThrow(() -> new IllegalArgumentException("Không tìm thấy sản phẩm ID: " + productId));
 
+        stringRedisTemplate.opsForValue().set(
+                STOCK_KEY_PREFIX + productId,
+                String.valueOf(product.getStock())
+        );
 
-        return "";
+        // Xóa cờ hết hàng trên RAM để mở bán lại
+        soldOutMap.remove(productId);
+
+        log.info("[FlashSale] Đã nạp tồn kho productId={} với stock={} lên Redis", productId, product.getStock());
+        return "Đã nạp " + product.getStock() + " sản phẩm lên Redis";
     }
 }
