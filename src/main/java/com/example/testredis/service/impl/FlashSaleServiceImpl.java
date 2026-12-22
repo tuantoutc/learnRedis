@@ -1,8 +1,9 @@
 package com.example.testredis.service.impl;
 
+import com.example.testredis.domain.dto.request.OrderItemRequest;
+import com.example.testredis.domain.dto.request.OrderRequest;
+import com.example.testredis.domain.dto.response.SaleOrderSimpleResponse;
 import com.example.testredis.domain.entity.ProductEntity;
-import com.example.testredis.domain.record.FlashSaleRequest;
-import com.example.testredis.domain.record.FlashSaleResponse;
 import com.example.testredis.repository.ProductRepository;
 import com.example.testredis.service.FlashSaleService;
 import jakarta.annotation.PostConstruct;
@@ -13,11 +14,13 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 
 @Service
@@ -27,6 +30,9 @@ public class FlashSaleServiceImpl implements FlashSaleService {
 
     public static final String STOCK_KEY_PREFIX = "flash_sale:stock:";
     public static final String ORDER_STREAM_KEY = "flash_sale:orders:stream";
+
+    // Khai báo prefix key Idempotency
+    private static final String IDEM_KEY_PREFIX = "flash_sale:idem:";
 
     private final ProductRepository productRepository;
     private final StringRedisTemplate stringRedisTemplate;
@@ -108,48 +114,96 @@ public class FlashSaleServiceImpl implements FlashSaleService {
 //    }
 
     @Override
-    public FlashSaleResponse sale(FlashSaleRequest request) {
-        Long productId = request.productId();
+    public SaleOrderSimpleResponse sale(OrderRequest request, String idempotencyKey) {
 
-        // 1. Chặn ngay trên RAM nếu sản phẩm đã hết sạch hàng (tốn 0ms mạng)
-        if (Boolean.TRUE.equals(soldOutMap.get(productId))) {
-            return new FlashSaleResponse(request, "Sản phẩm đã hết hàng", LocalDateTime.now());
+        // Dùng luôn idempotencyKey làm orderId (mã đơn hàng duy nhất)
+        String orderId = idempotencyKey;
+        String idemKey = IDEM_KEY_PREFIX + orderId;
+
+        // 1. Chặn bấm đúp trên Redis (tốn 1 byte giá trị "1", tự xóa sau 10 phút)
+        Boolean isFirst = stringRedisTemplate.opsForValue()
+                .setIfAbsent(idemKey, "1", Duration.ofMinutes(10));
+        if (Boolean.FALSE.equals(isFirst)) {
+            return new SaleOrderSimpleResponse(
+                    request.customerName(),
+                    "Yêu cầu đã được ghi nhận (Mã đơn: " + orderId + "), vui lòng đợi kết quả",
+                    LocalDateTime.now()
+            );
         }
 
-        // 2. Tạo mã đơn hàng duy nhất và gọi Lua Script (Trừ kho + XADD vào Stream nguyên tử)
-        String orderId = UUID.randomUUID().toString();
-        String stockKey = STOCK_KEY_PREFIX + productId;
+        // 2. Gom nhóm các dòng sản phẩm trùng nhau (VD: dòng 1 mua SP A sl 1, dòng 2 mua SP A sl 2 -> SP A sl 3)
+        Map<Long, Integer> productQtyMap = request.items().stream()
+                .collect(Collectors.toMap(
+                        OrderItemRequest::productId,
+                        OrderItemRequest::quantity,
+                        Integer::sum
+                ));
 
+        // 3. Chặn nhanh trên RAM nếu bất kỳ sản phẩm nào trong đơn đã hết sạch hàng
+        for (Long productId : productQtyMap.keySet()) {
+            if (Boolean.TRUE.equals(soldOutMap.get(productId))) {
+                stringRedisTemplate.delete(idemKey); // Xóa idemKey để user chọn SP khác hoặc thử lại được
+                return new SaleOrderSimpleResponse(
+                        request.customerName(),
+                        "Sản phẩm ID " + productId + " đã hết hàng",
+                        LocalDateTime.now()
+                );
+            }
+        }
+
+        // 4. Chuẩn bị KEYS và ARGV khớp với flash_sale_stream.lua
+        // KEYS[1]: ORDER_STREAM_KEY
+        // KEYS[2..N]: flash_sale:stock:{productId}
+        List<String> keys = new ArrayList<>();
+        keys.add(ORDER_STREAM_KEY);
+
+        // ARGV[1]: orderId, ARGV[2]: userId (nếu OrderRequest chưa có userId thì tạm dùng customerName hoặc thêm field userId vào OrderRequest)
+        // ARGV[3]: items chuỗi gọn "1:2,5:1"
+        // ARGV[4..M]: quantity tương ứng từng productId
+        List<String> args = new ArrayList<>();
+        args.add(orderId);
+        args.add(String.valueOf(request.userId())); // Đổi thành request.customerPhone() hoặc thêm field userId vào OrderRequest nếu báo lỗi
+
+        List<String> itemPairs = new ArrayList<>();
+        List<String> qtyArgs = new ArrayList<>();
+
+        for (Map.Entry<Long, Integer> entry : productQtyMap.entrySet()) {
+            Long productId = entry.getKey();
+            Integer qty = entry.getValue();
+
+            keys.add(STOCK_KEY_PREFIX + productId);
+            itemPairs.add(productId + ":" + qty);
+            qtyArgs.add(String.valueOf(qty));
+        }
+
+        String itemsPayload = String.join(",", itemPairs);
+        args.add(itemsPayload);
+        args.addAll(qtyArgs);
+
+        // 5. Thực thi Lua Script nguyên tử
         long result = stringRedisTemplate.execute(
                 flashSaleStreamScript,
-                Arrays.asList(stockKey, ORDER_STREAM_KEY), // KEYS[1], KEYS[2]
-                String.valueOf(request.quantity()),        // ARGV[1]
-                String.valueOf(productId),                 // ARGV[2]
-                String.valueOf(request.userId()),          // ARGV[3]
-                orderId                                    // ARGV[4]
+                keys,
+                args.toArray()
         );
 
-        // 3. Xử lý mã trả về từ Lua Script
+        // 6. Xử lý mã trả về từ Lua Script
         if (result == -1L) {
-            return new FlashSaleResponse(request, "Sản phẩm chưa mở bán Flash Sale", LocalDateTime.now());
+            stringRedisTemplate.delete(idemKey);
+            return new SaleOrderSimpleResponse(request.customerName(), "Có sản phẩm chưa mở bán Flash Sale", LocalDateTime.now());
         }
         if (result == -2L) {
-            soldOutMap.put(productId, true); // Bật cờ hết hàng trên RAM
-            return new FlashSaleResponse(request, "Không mua được gì cả do hết hàng", LocalDateTime.now());
+            stringRedisTemplate.delete(idemKey);
+            return new SaleOrderSimpleResponse(request.customerName(), "Có sản phẩm đã hết sạch hàng", LocalDateTime.now());
         }
         if (result == -3L) {
-            // KHÔNG bật soldOutMap ở đây vì kho vẫn còn ít hàng cho người đặt số lượng nhỏ hơn
-            return new FlashSaleResponse(request, "Kho không đủ số lượng bạn đặt", LocalDateTime.now());
+            stringRedisTemplate.delete(idemKey);
+            return new SaleOrderSimpleResponse(request.customerName(), "Kho không đủ số lượng bạn đặt", LocalDateTime.now());
         }
 
-        // Nếu tồn kho vừa về đúng 0 -> bật cờ hết hàng ngay lập tức
-        if (result == 0L) {
-            soldOutMap.put(productId, true);
-        }
-
-        // 4. Trả kết quả ngay lập tức, việc ghi DB sẽ do Consumer chạy nền xử lý
-        return new FlashSaleResponse(
-                request,
+        // 7. Sửa lại đúng kiểu trả về SaleOrderSimpleResponse
+        return new SaleOrderSimpleResponse(
+                request.customerName(),
                 "Đặt hàng thành công (Mã đơn: " + orderId + "), đang xử lý",
                 LocalDateTime.now()
         );
@@ -165,7 +219,8 @@ public class FlashSaleServiceImpl implements FlashSaleService {
 
         stringRedisTemplate.opsForValue().set(
                 STOCK_KEY_PREFIX + productId,
-                String.valueOf(product.getStock())
+                String.valueOf(product.getStock()),
+                Duration.ofHours(2) // Hoặc Duration.ofMinutes(30), tùy thời lượng Flash Sale)
         );
 
         // Xóa cờ hết hàng trên RAM để mở bán lại

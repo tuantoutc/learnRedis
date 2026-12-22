@@ -1,11 +1,11 @@
 package com.example.testredis.service;
 
-import com.example.testredis.domain.record.FlashSaleRequest;
-import com.example.testredis.domain.record.FlashSaleResponse;
+import com.example.testredis.domain.dto.request.OrderRequest;
+import com.example.testredis.domain.dto.response.SaleOrderSimpleResponse;
 
 public interface FlashSaleService {
 
-    FlashSaleResponse sale(FlashSaleRequest request);
+    SaleOrderSimpleResponse sale(OrderRequest request, String idempotencyKey);
 
     String resetStockFlashSale(Long productId);
 
